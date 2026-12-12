@@ -14,6 +14,8 @@ import android.os.Handler;
 import android.os.Looper;
 import android.provider.Settings;
 import android.view.Gravity;
+import android.view.MotionEvent;
+import android.view.View;
 import android.view.WindowManager;
 import android.widget.*;
 import java.util.ArrayList;
@@ -36,6 +38,25 @@ public class MainActivity extends Activity {
     private BluetoothDevice host;
     private boolean registered, registering, requestingProfile, sending, connecting;
     private boolean destroyed;
+    private static final long IDLE_MS = 20000, FIRST_REPEAT_MS = 400, REPEAT_MS = 180;
+    private FrameLayout frame;
+    private View blackout;
+    private CheckBox idleEnabled;
+    private boolean resumed, blanked, wakeGesture, touchActive;
+    private float oldBrightness = -1f;
+    private int oldSystemUi;
+    private int heldBit;
+    private Button heldButton;
+    private final Runnable idleTask = this::enterIdle;
+    private final Runnable repeatTask = new Runnable() {
+        @Override public void run() {
+            if (heldBit == 0 || !resumed || !hasWindowFocus() || blanked || !volumeReady()) {
+                stopRepeat(); return;
+            }
+            if (!sending) send(heldBit);
+            if (heldBit != 0) handler.postDelayed(this, REPEAT_MS);
+        }
+    };
     private TextView status;
     private Spinner selector;
     private Button up, down, connect;
@@ -57,7 +78,7 @@ public class MainActivity extends Activity {
         status.setTextColor(0xFFB8C6D6); status.setPadding(0,dp(8),0,dp(8)); root.addView(status);
         up = volumeButton("+\nVOLUME",0xFF294663); down = volumeButton("−\nVOLUME",0xFF303A47);
         root.addView(up, weighted()); root.addView(down, weighted());
-        up.setOnClickListener(v -> send(1)); down.setOnClickListener(v -> send(2));
+        bindVolume(up,1); bindVolume(down,2);
         selector = new Spinner(this); root.addView(selector, new LinearLayout.LayoutParams(-1,dp(48)));
         connect = new Button(this); connect.setText("Connecter / déconnecter"); root.addView(connect);
         connect.setOnClickListener(v -> connectSelected());
@@ -79,12 +100,118 @@ public class MainActivity extends Activity {
             }
             startActivity(new Intent(Settings.ACTION_BLUETOOTH_SETTINGS));
         });
-        setContentView(root);
+        idleEnabled = new CheckBox(this);
+        idleEnabled.setText("Veille noire après 20 s");
+        idleEnabled.setTextColor(0xFFB8C6D6);
+        idleEnabled.setChecked(getPreferences(MODE_PRIVATE).getBoolean("idleEnabled", true));
+        root.addView(idleEnabled);
+        idleEnabled.setOnCheckedChangeListener((button, checked) -> {
+            getPreferences(MODE_PRIVATE).edit().putBoolean("idleEnabled",checked).apply();
+            if (!checked) leaveIdle();
+            armIdle();
+        });
+        frame = new FrameLayout(this);
+        frame.addView(root, new FrameLayout.LayoutParams(-1,-1));
+        blackout = new View(this);
+        blackout.setBackgroundColor(Color.BLACK);
+        blackout.setVisibility(View.GONE);
+        frame.addView(blackout, new FrameLayout.LayoutParams(-1,-1));
+        setContentView(frame);
         BluetoothManager manager = getSystemService(BluetoothManager.class);
         adapter = manager == null ? null : manager.getAdapter();
         setStatus("Initialisation Bluetooth…");
         buttons();
         setup(true);
+    }
+    private boolean volumeReady() {
+        return registered && hid != null && host != null && !connecting && allowed();
+    }
+    private void bindVolume(Button button, int bit) {
+        button.setOnClickListener(v -> { if (!blanked && !sending) send(bit); });
+        button.setOnTouchListener((v, event) -> {
+            switch(event.getActionMasked()) {
+                case MotionEvent.ACTION_DOWN:
+                    if (!button.isEnabled() || blanked) return true;
+                    stopRepeat();
+                    heldBit = bit;
+                    heldButton = button;
+                    button.setPressed(true);
+                    button.performClick();
+                    if (heldBit != 0) handler.postDelayed(repeatTask,FIRST_REPEAT_MS);
+                    return true;
+                case MotionEvent.ACTION_MOVE:
+                    if (heldButton == button && (event.getX() < 0 || event.getY() < 0 ||
+                            event.getX() >= button.getWidth() || event.getY() >= button.getHeight())) stopRepeat();
+                    return true;
+                case MotionEvent.ACTION_UP:
+                case MotionEvent.ACTION_CANCEL:
+                case MotionEvent.ACTION_POINTER_DOWN:
+                case MotionEvent.ACTION_POINTER_UP:
+                    stopRepeat();
+                    return true;
+                default: return true;
+            }
+        });
+    }
+    private void stopRepeat() {
+        heldBit = 0;
+        handler.removeCallbacks(repeatTask);
+        if (heldButton != null) { heldButton.setPressed(false); heldButton = null; }
+    }
+    private void armIdle() {
+        handler.removeCallbacks(idleTask);
+        if (resumed && hasWindowFocus() && !blanked && !touchActive && heldBit == 0 &&
+                idleEnabled != null && idleEnabled.isChecked() && volumeReady()) {
+            handler.postDelayed(idleTask, IDLE_MS);
+        }
+    }
+    private void enterIdle() {
+        if (!resumed || !hasWindowFocus() || blanked || touchActive || heldBit != 0 ||
+                !volumeReady() || !idleEnabled.isChecked()) return;
+        blanked = true;
+        WindowManager.LayoutParams params = getWindow().getAttributes();
+        oldBrightness = params.screenBrightness;
+        oldSystemUi = getWindow().getDecorView().getSystemUiVisibility();
+        params.screenBrightness = 0.01f;
+        getWindow().setAttributes(params);
+        blackout.setVisibility(View.VISIBLE);
+        getWindow().getDecorView().setSystemUiVisibility(oldSystemUi |
+                View.SYSTEM_UI_FLAG_FULLSCREEN | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION |
+                View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY);
+    }
+    private void leaveIdle() {
+        if (!blanked) return;
+        blanked = false;
+        WindowManager.LayoutParams params = getWindow().getAttributes();
+        params.screenBrightness = oldBrightness;
+        getWindow().setAttributes(params);
+        getWindow().getDecorView().setSystemUiVisibility(oldSystemUi);
+        blackout.setVisibility(View.GONE);
+    }
+    @Override public boolean dispatchTouchEvent(MotionEvent event) {
+        int action = event.getActionMasked();
+        if (action == MotionEvent.ACTION_DOWN) {
+            touchActive = true;
+            handler.removeCallbacks(idleTask);
+            wakeGesture = blanked;
+            if (wakeGesture) leaveIdle();
+        }
+        if (action == MotionEvent.ACTION_POINTER_DOWN) stopRepeat();
+        boolean consumed = wakeGesture || super.dispatchTouchEvent(event);
+        if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
+            stopRepeat();
+            touchActive = false;
+            wakeGesture = false;
+            armIdle();
+        }
+        return consumed;
+    }
+    @Override public void onWindowFocusChanged(boolean focus) {
+        super.onWindowFocusChanged(focus);
+        if (!focus) {
+            stopRepeat(); handler.removeCallbacks(idleTask);
+            leaveIdle(); touchActive = false; wakeGesture = false;
+        } else armIdle();
     }
     private int dp(int value) { return Math.round(value * getResources().getDisplayMetrics().density); }
     private LinearLayout.LayoutParams weighted() {
@@ -98,15 +225,28 @@ public class MainActivity extends Activity {
     }
     private void setStatus(String s) { status.setText(s); }
     private void buttons() {
-        boolean ready = registered && host != null && !connecting && !sending;
+        // Keep the touched view enabled during the short HID press/release cycle.
+        boolean ready = volumeReady();
+        if (!ready) { stopRepeat(); leaveIdle(); }
         up.setEnabled(ready); down.setEnabled(ready); up.setAlpha(ready?1f:0.45f); down.setAlpha(ready?1f:0.45f);
-        connect.setEnabled(registered && !connecting && !sending);
+        connect.setEnabled(registered && !connecting && !sending && heldBit == 0);
+        armIdle();
     }
     private boolean allowed() {
         return Build.VERSION.SDK_INT < 31 || (checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT)==PackageManager.PERMISSION_GRANTED
             && checkSelfPermission(Manifest.permission.BLUETOOTH_ADVERTISE)==PackageManager.PERMISSION_GRANTED);
     }
-    @Override protected void onResume() { super.onResume(); if (status != null) setup(false); }
+    @Override protected void onResume() {
+        super.onResume(); resumed = true;
+        if (status != null) setup(false);
+        armIdle();
+    }
+    @Override protected void onPause() {
+        resumed = false;
+        stopRepeat(); handler.removeCallbacks(idleTask);
+        leaveIdle(); touchActive = false; wakeGesture = false;
+        super.onPause();
+    }
     @Override public void onRequestPermissionsResult(int code,String[] p,int[] grants) {
         super.onRequestPermissionsResult(code,p,grants); if (code==10) setup(false);
     }
@@ -206,7 +346,7 @@ public class MainActivity extends Activity {
         if (!registered || hid==null || host==null || connecting || sending || !allowed()) return;
         BluetoothHidDevice profile=hid; BluetoothDevice target=host;
         try {
-            if (!profile.sendReport(target,1,new byte[]{(byte)bit})) { setStatus("Commande non envoyée"); return; }
+            if (!profile.sendReport(target,1,new byte[]{(byte)bit})) { setStatus("Commande non envoyée"); stopRepeat(); return; }
             sending=true; buttons();
             handler.postDelayed(() -> {
                 if (destroyed) return;
@@ -219,10 +359,10 @@ public class MainActivity extends Activity {
                 } catch (RuntimeException e) { host=null; setStatus("Connexion perdue"); }
                 sending=false; buttons();
             },60);
-        } catch (RuntimeException e) { setStatus("Envoi impossible"); }
+        } catch (RuntimeException e) { setStatus("Envoi impossible"); stopRepeat(); }
     }
     @Override protected void onDestroy() {
-        destroyed=true; handler.removeCallbacksAndMessages(null);
+        stopRepeat(); leaveIdle(); destroyed=true; handler.removeCallbacksAndMessages(null);
         if (hid!=null) {
             try { if (allowed()) { if (host!=null) { hid.sendReport(host,1,new byte[]{0}); hid.disconnect(host); } hid.unregisterApp(); } } catch (RuntimeException ignored) { }
             adapter.closeProfileProxy(BluetoothProfile.HID_DEVICE,hid);
