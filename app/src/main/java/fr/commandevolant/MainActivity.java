@@ -157,6 +157,7 @@ public class MainActivity extends Activity {
         heldBit = 0;
         handler.removeCallbacks(repeatTask);
         if (heldButton != null) { heldButton.setPressed(false); heldButton = null; }
+        if (connect != null) connect.setEnabled(registered && !connecting && !sending);
     }
     private void armIdle() {
         handler.removeCallbacks(idleTask);
